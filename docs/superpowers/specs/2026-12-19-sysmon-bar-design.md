@@ -18,7 +18,7 @@
 **本版包含：**
 
 - 指标：`cpu_usage`、`cpu_freq`、`gpu_usage`、`gpu_temp`、`mem_usage`、`net_up`、`net_down`、`cpu_temp`、`disk_temp`。
-- Windows：任务栏嵌入、GDI 双缓冲自绘、原生右键菜单、开机自启（注册表 Run）。
+- Windows：任务栏托盘区左侧覆盖显示（置顶无边框窗口覆盖在任务栏上方 + 采样任务栏背景色无缝融合）、GDI 双缓冲自绘、原生右键菜单、开机自启（注册表 Run）。
 - Linux（X11）：面板嵌入/dock 回退、fontdue 软件渲染、自绘右键菜单、XDG 自启 `.desktop`。
 - TOML 配置：默认值、首次生成、读写、损坏回退。
 - CLI：`--config <path>`、`--check`（采集一次打印指标后退出）、`--help`、`--version`。
@@ -68,9 +68,9 @@ src/
 └─ platform/
    ├─ mod.rs          平台入口声明与公共常量
    ├─ windows/
-   │  ├─ mod.rs       消息循环、定时器、状态机（嵌入/重定位/菜单回调/保存配置）
-   │  ├─ taskbar.rs   查找 Shell_TrayWnd/TrayNotifyWnd、SetParent、定位、TaskbarCreated
-   │  ├─ gdi.rs       双缓冲绘制：字体、文本测量、背景擦除、逐格绘制
+   │  ├─ mod.rs       消息循环、定时器、状态机（定位/置顶/菜单回调/保存配置）
+   │  ├─ taskbar.rs   查找 Shell_TrayWnd/TrayNotifyWnd、定位计算、置顶放置、TaskbarCreated
+   │  ├─ gdi.rs       双缓冲绘制：字体、文本测量、背景填充（含屏幕采样）、逐格绘制
    │  ├─ menu.rs      右键菜单构建与 ID 映射
    │  └─ autostart.rs 注册表 Run 键读写
    └─ linux/
@@ -130,24 +130,28 @@ src/
   - `dark`：标签 `#E6E6E6`，数值绿 `#3DDC84`，警告 `#FFC107`，严重 `#F44336`
   - 配置中的 `label_color`/`value_color`/`warn_color`/`crit_color` 非空时覆盖主题默认值。
 - 阈值判定：百分比类指标（`cpu_usage`、`gpu_usage`、`mem_usage`）≥ `warn_percent`（默认 80）→ 警告色，≥ `crit_percent`（默认 90）→ 严重色；温度类指标 ≥ `temp_warn`（默认 75℃）→ 警告色，≥ `temp_crit`（默认 85℃）→ 严重色；不可用值为标签色/中性色 `#808080`。
-- 背景：`background = "auto"`（默认）或 `#RRGGBB`/`#AARRGGBB`。Windows `auto` 用 `DrawThemeParentBackground` 擦除，失败回退主题底色（light `#F3F3F3`，dark `#202020`）；Linux `auto` 视为不透明 `#202020`。
+- 背景：`background = "auto"`（默认）或 `#RRGGBB`/`#AARRGGBB`（忽略 alpha）。Windows `auto` 在附着任务栏时采样任务栏背景色（屏幕 DC `GetPixel`，取托盘区左侧任务栏空白处），采样失败回退主题底色；Linux `auto` 使用主题底色（light `#F3F3F3`，dark `#202020`）。
 
-## 7. Windows 平台实现
+## 7. Windows 平台实现（已按 Win11 实机验证结果调整）
 
-- **DPI**：启动时 `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`；尺寸/字高按窗口 DPI（`GetDpiForWindow`）缩放。
-- **嵌入**：
-  1. 注册自定义窗口类，创建 `WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE` 无边框窗口（不显示在任务栏/Alt-Tab）。
-  2. `FindWindowW("Shell_TrayWnd")` 找任务栏，`FindWindowExW(Shell_TrayWnd, "TrayNotifyWnd")` 找托盘区；将子窗口 `SetParent` 到任务栏宿主窗口（主路径 `Shell_TrayWnd`；若实测被遮挡则改用其子容器，以实机验证为准）。
-  3. 定位：取 `TrayNotifyWnd` 屏幕矩形，换算为相对宿主客户区坐标，置于托盘区左侧并垂直居中；`SetWindowPos(HWND_TOP, ...)` 保证层级在兄弟子窗口之上。
-  4. 记录任务栏自隐藏状态：任务栏不可见（0 高度/移出屏幕）时隐藏监控条，恢复后重新定位。
-- **刷新与重定位**：`SetTimer` 定时驱动刷新（`refresh_ms`）；每次刷新检测 `TrayNotifyWnd` 屏幕矩形、任务栏高度/DPI 是否变化，变化则重新计算宽度并定位。另监听 `RegisterWindowMessageW("TaskbarCreated")` 处理 explorer 重启：任务栏消息到达后 1 秒重试查找宿主，直到成功。
-- **绘制**：`WM_ERASEBKGND` 擦背景；`WM_PAINT` 用内存 DC 双缓冲绘制全部文本，`BitBlt` 到窗口，避免闪烁。字体 `CreateFontW`，默认 `Microsoft YaHei UI`，`ANTIALIASED_QUALITY`/`CLEARTYPE_QUALITY`，`SetBkMode(TRANSPARENT)`。
-- **右键菜单**：`WM_RBUTTONUP` 时 `TrackPopupMenuEx(TPM_RETURNCMD | TPM_RIGHTBUTTON)`，菜单项：
-  - 标题/分隔：9 个指标勾选项（带 `MF_CHECKED`）、分隔线、单行/双行（radio 样式）、主题 浅色/深色、刷新间隔（500ms/1s/2s/5s radio）、开机自启（勾选）、打开配置文件、退出。
-  - 选中后按 ID 映射修改 Config（至少保留 1 个指标启用；取消最后一个时忽略）、保存并重绘。
-  - `打开配置文件`：`ShellExecuteW` 以 `config.toml` 路径调用默认打开方式。
+> 实现记录：Windows 11 任务栏由 XAML/DirectComposition 合成（`Windows.UI.Composition.DesktopWindowContentBridge` 覆盖整个任务栏），实测挂在 `Shell_TrayWnd` 下的 GDI 子窗口不可见。因此最终实现改为**顶层置顶无边框窗口悬浮覆盖在任务栏托盘区左侧**，并采样任务栏背景色让纯色背景无缝融入。
+
+- **DPI**：启动时 `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`；尺寸/字高按窗口 DPI（`GetDpiForWindow`，125% 缩放为 120）缩放。
+- **窗口样式**：`WS_POPUP | WS_CLIPSIBLINGS`，扩展样式 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`；初始隐藏，不抢焦点、不出现在任务栏按钮/Alt-Tab。
+- **定位**：
+  1. `FindWindowW("Shell_TrayWnd")` 找任务栏，`FindWindowExW(Shell_TrayWnd, "TrayNotifyWnd")` 找托盘区；`GetWindowRect` 取屏幕矩形。
+  2. 目标位置：`screen_x = tray.left - bar_w - 4px(按 DPI 缩放)`（不足则贴任务栏左边）、`screen_y = taskbar.top + (taskbar_h - bar_h)/2`，高度取任务栏高度（满高）。
+  3. 计算缓存键 `PlaceKey`（条宽/条高/任务栏矩形/托盘矩形/屏幕位置/DPI）；仅当键变化时 `SetWindowPos(HWND_TOPMOST, ..., SWP_NOACTIVATE | SWP_SHOWWINDOW)`，未变化时仅重新声明置顶（`SWP_NOMOVE | SWP_NOSIZE`）防止被重新激活的任务栏盖住。
+- **背景色采样**：附着任务栏时先隐藏自身，再用屏幕 DC `GetPixel` 采样托盘区左侧任务栏空白处颜色作为 `auto` 背景；`background` 配置为 `#RRGGBB`/`#AARRGGBB` 时使用配置色。采样失败回退主题底色。
+- **刷新与重定位**：`SetTimer` 定时驱动刷新（`refresh_ms`）；每次检查任务栏窗口/托盘区是否仍有效、任务栏是否可见；任务栏自动隐藏（屏幕内可见高度 < 12px）时隐藏自身并继续采集，恢复后重新显示。`RegisterWindowMessageW("TaskbarCreated")` 消息触发重新查找任务栏并重新采样背景。
+- **绘制**：`WM_ERASEBKGND` 返回 1；`WM_PAINT` 用内存 DC 双缓冲：填充背景色 → `SetBkMode(TRANSPARENT)` → 逐格 `DrawTextW(DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT)` → `BitBlt` 到窗口 DC。字体 `CreateFontW`，默认 `Microsoft YaHei UI`，`CLEARTYPE_QUALITY`，字号按 DPI 缩放。
+- **右键菜单**：`WM_RBUTTONUP` / `WM_CONTEXTMENU` 时 `TrackPopupMenuEx(TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY)`，菜单项：
+  - 9 个指标勾选项（`MF_CHECKED`）、分隔线、单行/双行（radio 样式）、浅色/深色主题、刷新间隔（500ms/1s/2s/5s）、开机自启（勾选）、打开配置文件、退出。
+  - 选中后按 ID 映射修改 Config（至少保留 1 个指标启用；取消最后一个时忽略）、保存 TOML（失败 stderr 提示但继续生效）、重建主题/定时器并重排重绘；配置损坏/缺失恢复已在配置模块处理。
+  - `打开配置文件`：`ShellExecuteW` 打开 `config.toml`。
 - **开机自启**：写/删 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 值 `sysmon-bar` = 当前 exe 绝对路径（带引号）；菜单显示实际注册表状态。
-- **退出**：销毁窗口、释放资源。
+- **退出**：菜单"退出"调用 `PostQuitMessage`，消息循环结束后释放 GDI 资源与状态。
+- **发布版**：`windows_subsystem = "windows"`（双击启动无控制台窗口）；`--check`/`--help`/`--version` 通过 `AttachConsole(ATTACH_PARENT_PROCESS)` 附加父控制台输出。
 
 ## 8. Linux（X11）平台实现
 
@@ -248,7 +252,7 @@ font_path = ""             # 空 = 自动查找
 ## 12. 已知限制与风险
 
 - Windows CPU/磁盘温度依赖硬件与管理员权限，部分机器长期显示 `--`（不崩溃）；GPU 使用率无 NVIDIA 时走 PDH 通用计数器（Windows 10 1709+ 可用）。
-- Windows 任务栏宿主窗口层级在不同版本（Win10/Win11、任务栏对齐方式、自动隐藏）可能需实测微调；实现以实机验证为准。
+- Windows 采用置顶覆盖窗口悬浮在任务栏托盘区左侧：任务栏使用主题强调色或半透明流动效果时，采样得到的纯色背景只是近似值；任务栏自动隐藏与 explorer 重启已处理，其他全屏/置顶窗口的遮挡关系未特殊处理（当前 Win11 实机已验证显示、右键菜单、菜单点击写配置与 release 构建）。
 - Linux 各面板（xfce4-panel/lxpanel/tint2 等）对外部子窗口 reparent 的兼容性不一；失败时自动回退 dock 条。本机无法实测 Linux，需用户实机验证。
 - 菜单保存会重写 config.toml（手工注释不保留）。
 - 单线程采集+绘制，若某指标采集异常缓慢可能影响刷新节奏（通过失败标记避免重复重试）。

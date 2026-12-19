@@ -1594,6 +1594,54 @@ git commit -m "chore: final verification and Linux docs"
 
 ---
 
-## Linux 实机验证步骤（Task 18 追加）
+## 执行记录：与计划的偏差
 
-（实现完成后补充）
+- **Windows 任务栏实现**：计划为 "SetParent 子窗口嵌入 Shell_TrayWnd"。实机验证发现 Windows 11 任务栏由 XAML/DirectComposition 合成，GDI 子窗口不可见（`WindowFromPoint` 能命中但屏幕不显示绘制内容）。改为 `WS_POPUP` 顶层置顶覆盖窗口（`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`）+ 采样任务栏背景色实现无缝背景，最终已在 Win11 实机验证通过。详见 spec §7。
+- **NVML 依赖**：计划用 `nvml-wrapper`，实际改用 `libloading` 直接动态加载 `nvml.dll` / `libnvidia-ml.so.1`（少一个依赖、控制更直接）。
+- **Windows crate 版本**：`windows = "0.61"`（本机已有缓存；0.101 下载受阻且 API 差异小）。
+- **Windows 菜单/指标细节**：`menu.rs` 抽为平台无关模块，两个平台共用同一份菜单模型与 `apply_config_action`；`--check` 输出顺序遵循 `items.order`。
+- **Linux `background = "auto"`**：使用主题底色（light `#F3F3F3` / dark `#202020`），而不是 spec 早期写的固定 `#202020`，避免默认浅色主题下深色文字配深色背景不可读。已在 spec §6 同步修订。
+
+## Linux 实机验证步骤
+
+本机为 Windows，无法实机运行 Linux 代码；已完成 `cargo check --target x86_64-unknown-linux-gnu` 交叉编译检查（需 `rustup target add x86_64-unknown-linux-gnu`，仅检查不链接）。在 Linux 实机请按以下步骤验证：
+
+1. **构建与单测**
+   ```bash
+   # 需要 Rust 工具链（1.98+）
+   cargo test
+   cargo build --release
+   ls -lh target/release/sysmon-bar
+   ```
+   预期：全部单元测试通过；生成单个可执行文件。
+
+2. **采集自检（不需要图形界面）**
+   ```bash
+   ./target/release/sysmon-bar --check
+   ```
+   预期：输出 `cpu_usage=...` 等 8 行（`cpu_temp` 默认关闭）；温度指标来自 `/sys/class/hwmon`，无对应硬件或权限时显示 `--`。
+
+3. **X11 桌面运行**
+   ```bash
+   echo $XDG_SESSION_TYPE   # 需要 x11（或 XWayland）
+   ./target/release/sysmon-bar
+   ```
+   - 有面板（xfce4-panel / lxpanel / tint2 等）：预期附着在面板右侧（`[linux] embed_side = "right"` 可改 left），日志无报错。
+   - 无面板或 reparent 失败：stderr 会提示"嵌入面板失败（…），回退为 dock 贴边条"或直接以 dock 模式出现在屏幕顶部（`dock_position = "bottom"` 可改底部）。
+   - 查看是否出现两行指标（标签深色、数值绿色，默认浅色主题、`#F3F3F3` 背景）。
+   - 纯 Wayland（无 DISPLAY）：预期输出中文提示并以退出码 2 退出。
+   - 缺中文字体：预期提示安装 `fonts-noto-cjk`；安装后重试，或在 `~/.config/sysmon-bar/config.toml` 的 `[linux] font_path` 指定字体文件。
+
+4. **右键菜单与配置持久化**
+   - 在监控条上点右键：预期弹出深色自绘菜单（勾选项 ✓、单选 ●、分隔线、中文标签）。
+   - 点击"CPU 使用率"取消勾选：预期监控条立即少一项，且 `~/.config/sysmon-bar/config.toml` 中 `cpu_usage = false`；再次勾选恢复。
+   - 依次验证：GPU 使用率、内存占用率、网络上行/下行、CPU 频率、GPU 温度、磁盘温度、CPU 温度；单行/双行；浅色/深色主题；刷新间隔 0.5/1/2/5 秒；打开配置文件（调用 `xdg-open`）；退出。
+   - 取消最后一个启用项：预期被忽略（至少保留 1 项）。
+
+5. **开机自启**
+   - 菜单勾选"开机自启"：预期生成 `~/.config/autostart/sysmon-bar.desktop`，`Exec=` 指向当前可执行文件绝对路径。
+   - 取消勾选：预期文件被删除。
+
+6. **panel 变化与退出**
+   - 调整/重启面板后观察监控条跟随（面板 `ConfigureNotify` 触发重新定位）。
+   - 退出后确认进程结束，无残留窗口或指针抓取。

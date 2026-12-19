@@ -1,5 +1,8 @@
 //! sysmon-bar 入口：CLI 解析、--check 模式与平台启动。
 
+// 发布版在 Windows 下使用 GUI 子系统，避免双击启动时弹出控制台窗口。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -8,6 +11,23 @@ use sysmon_bar::config::{self, Config};
 use sysmon_bar::format::format_value;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 发布版 GUI 子系统下，为了让 `--check`/`--help`/`--version` 输出到调用它的终端，
+/// 尝试附加到父进程控制台（从资源管理器启动时会静默失败，无副作用）。
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_parent_console() {}
 
 fn print_usage() {
     println!("sysmon-bar {VERSION}");
@@ -21,6 +41,7 @@ fn print_usage() {
 }
 
 fn main() {
+    attach_parent_console();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_path: Option<PathBuf> = None;
     let mut check = false;

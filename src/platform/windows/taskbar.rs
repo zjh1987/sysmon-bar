@@ -1,8 +1,7 @@
 //! Windows 任务栏查找、嵌入与定位。
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 查找任务栏主窗口 `Shell_TrayWnd`。
@@ -92,31 +91,33 @@ pub fn compute_place_key(
     })
 }
 
-/// 把监控条窗口嵌入任务栏宿主并移动到期望位置。
-pub fn embed_and_place(bar: HWND, taskbar: HWND, key: &PlaceKey) -> bool {
+/// 把监控条窗口作为顶层置顶窗口放到任务栏上方（Win11 任务栏为 XAML 合成，子窗口不可见）。
+pub fn place_bar(bar: HWND, key: &PlaceKey) -> bool {
     unsafe {
-        if GetParent(bar).ok() != Some(taskbar) {
-            if SetParent(bar, Some(taskbar)).is_err() {
-                return false;
-            }
-        }
-        let mut origin = POINT { x: 0, y: 0 };
-        if !ClientToScreen(taskbar, &mut origin).as_bool() {
-            origin = POINT {
-                x: key.taskbar.0,
-                y: key.taskbar.1,
-            };
-        }
-        let x = key.screen_x - origin.x;
-        let y = key.screen_y - origin.y;
         SetWindowPos(
             bar,
-            Some(HWND_TOP),
-            x,
-            y,
+            Some(HWND_TOPMOST),
+            key.screen_x,
+            key.screen_y,
             key.bar_w,
             key.bar_h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        .is_ok()
+    }
+}
+
+/// 重新声明置顶（不改变位置与大小），避免被任务栏等置顶窗口盖住。
+pub fn raise_bar(bar: HWND) -> bool {
+    unsafe {
+        SetWindowPos(
+            bar,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
         .is_ok()
     }

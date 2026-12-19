@@ -1,9 +1,8 @@
-//! GDI 双缓冲绘制：字体、文本测量、背景擦除与逐格绘制。
+//! GDI 双缓冲绘制：字体、文本测量、背景填充与逐格绘制。
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 use crate::config::Config;
 use crate::layout::BarLayout;
@@ -13,8 +12,8 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 解析背景配置：`#RRGGBB` 或 `#AARRGGBB`（忽略 alpha）；其他返回 None。
-fn parse_bg_color(s: &str) -> Option<Rgb> {
+/// 解析背景配置：`#RRGGBB` 或 `#AARRGGBB`（忽略 alpha）；`auto`/非法返回 None。
+pub fn parse_bg_color(s: &str) -> Option<Rgb> {
     let hex = s.trim().trim_start_matches('#');
     match hex.len() {
         6 => Rgb::parse_hex(hex),
@@ -23,18 +22,24 @@ fn parse_bg_color(s: &str) -> Option<Rgb> {
     }
 }
 
-/// 调用 uxtheme!DrawThemeParentBackground 把父窗口（任务栏）背景画进内存 DC。
-fn draw_theme_parent_background(hwnd: HWND, hdc: HDC, rect: &RECT) -> bool {
-    type DrawFn = unsafe extern "system" fn(HWND, HDC, *const RECT) -> i32;
+/// 采样屏幕某点的颜色（用于 `background = "auto"` 时贴合任务栏底色）。
+pub fn sample_screen_color(x: i32, y: i32) -> Option<Rgb> {
     unsafe {
-        let Ok(uxtheme) = GetModuleHandleW(w!("uxtheme.dll")) else {
-            return false;
-        };
-        let Some(proc) = GetProcAddress(uxtheme, windows::core::s!("DrawThemeParentBackground")) else {
-            return false;
-        };
-        let f: DrawFn = std::mem::transmute(proc);
-        f(hwnd, hdc, rect) >= 0
+        let dc = GetDC(None);
+        if dc.0.is_null() {
+            return None;
+        }
+        let px = GetPixel(dc, x, y);
+        let _ = ReleaseDC(None, dc);
+        let v = px.0;
+        if v == 0xFFFF_FFFF {
+            return None;
+        }
+        Some(Rgb::new(
+            (v & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            ((v >> 16) & 0xFF) as u8,
+        ))
     }
 }
 
@@ -149,14 +154,7 @@ impl GdiResources {
     }
 
     /// 绘制到内存缓冲并 BitBlt 到目标 DC。
-    pub fn render(
-        &mut self,
-        paint_dc: HDC,
-        layout: &BarLayout,
-        theme: &Theme,
-        config: &Config,
-        hwnd: HWND,
-    ) {
+    pub fn render(&mut self, paint_dc: HDC, layout: &BarLayout, theme: &Theme, bg: Rgb) {
         if self.width <= 1 || self.height <= 1 || self.mem_dc.0.is_null() {
             return;
         }
@@ -167,20 +165,9 @@ impl GdiResources {
                 right: self.width,
                 bottom: self.height,
             };
-            let bg = if config.style.background.eq_ignore_ascii_case("auto") {
-                if draw_theme_parent_background(hwnd, self.mem_dc, &full) {
-                    None
-                } else {
-                    Some(theme.bg_fallback)
-                }
-            } else {
-                Some(parse_bg_color(&config.style.background).unwrap_or(theme.bg_fallback))
-            };
-            if let Some(color) = bg {
-                let brush = CreateSolidBrush(COLORREF(color.to_colorref()));
-                let _ = FillRect(self.mem_dc, &full, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-            }
+            let brush = CreateSolidBrush(COLORREF(bg.to_colorref()));
+            let _ = FillRect(self.mem_dc, &full, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
             let _ = SetBkMode(self.mem_dc, TRANSPARENT);
             let rows = layout.rows.max(1) as i32;
             let row_h = (self.height / rows).max(1);
@@ -232,9 +219,9 @@ unsafe fn draw_text_at(
     row_h: i32,
     right: i32,
     fmt: DRAW_TEXT_FORMAT,
-) {
+) -> i32 {
     if text.is_empty() {
-        return;
+        return 0;
     }
     let mut chars: Vec<u16> = text.encode_utf16().collect();
     let mut rc = RECT {
@@ -243,9 +230,7 @@ unsafe fn draw_text_at(
         right,
         bottom: top + row_h,
     };
-    unsafe {
-        let _ = DrawTextW(hdc, &mut chars, &mut rc, fmt);
-    }
+    unsafe { DrawTextW(hdc, &mut chars, &mut rc, fmt) }
 }
 
 impl Drop for GdiResources {

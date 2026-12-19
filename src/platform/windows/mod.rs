@@ -1,4 +1,8 @@
-//! Windows 平台层：任务栏嵌入、GDI 绘制、右键菜单与消息循环。
+//! Windows 平台层：顶层置顶窗口覆盖任务栏托盘区左侧、GDI 绘制、右键菜单与消息循环。
+//!
+//! 说明：Windows 11 任务栏由 XAML/DirectComposition 合成，挂到 `Shell_TrayWnd` 下的
+//! GDI 子窗口不可见，因此这里使用 WS_POPUP 置顶窗口悬浮在任务栏上方，并通过
+//! 采样任务栏背景色让 `background = "auto"` 与任务栏融为一体。
 
 mod autostart;
 mod gdi;
@@ -22,7 +26,7 @@ use crate::collector::Collector;
 use crate::config::{self, Config};
 use crate::layout::{self, BarLayout};
 use crate::menu::{apply_config_action, MenuAction, MenuOutcome};
-use crate::metrics::{Metrics, Theme};
+use crate::metrics::{Metrics, Rgb, Theme};
 
 const CLASS_NAME: &str = "SysmonBarWnd";
 const TIMER_ID: usize = 1;
@@ -52,10 +56,10 @@ pub fn run(config: Config, config_path: PathBuf) -> i32 {
         let state_ptr = Box::into_raw(state);
         let title = wide("sysmon-bar");
         let hwnd = match CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             PCWSTR(class_wide.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_CHILD | WS_CLIPSIBLINGS,
+            WS_POPUP | WS_CLIPSIBLINGS,
             0,
             0,
             10,
@@ -66,18 +70,19 @@ pub fn run(config: Config, config_path: PathBuf) -> i32 {
             Some(state_ptr as *const _),
         ) {
             Ok(h) => h,
-            Err(_) => {
+            Err(e) => {
                 // 创建失败：清理状态并退出
+                eprintln!("创建窗口失败：{e}");
                 drop(Box::from_raw(state_ptr));
                 return 1;
             }
         };
 
-        // 初始尝试嵌入任务栏
+        // 初始尝试定位到任务栏
         {
             let app = &mut *state_ptr;
             app.metrics = app.collector.update();
-            app.attach_taskbar();
+            app.attach_taskbar(hwnd);
             app.relayout(hwnd);
         }
         SetTimer(Some(hwnd), TIMER_ID, (*state_ptr).config.general.refresh_ms, None);
@@ -139,6 +144,8 @@ struct AppState {
     attached: bool,
     last_attempt: Option<Instant>,
     last_place: Option<taskbar::PlaceKey>,
+    /// 采样的任务栏背景色（`background = "auto"` 时使用）
+    sampled_bg: Option<Rgb>,
 }
 
 impl AppState {
@@ -159,6 +166,7 @@ impl AppState {
             attached: false,
             last_attempt: None,
             last_place: None,
+            sampled_bg: None,
         }
     }
 
@@ -167,10 +175,11 @@ impl AppState {
         self.taskbar = None;
         self.tray = None;
         self.last_place = None;
+        self.sampled_bg = None;
     }
 
-    /// 查找任务栏并记录宿主窗口（不直接定位）。
-    fn attach_taskbar(&mut self) {
+    /// 查找任务栏与托盘区，并采样任务栏背景色。
+    fn attach_taskbar(&mut self, hwnd: HWND) {
         let Some(taskbar) = taskbar::find_taskbar() else {
             self.reset_attachment();
             return;
@@ -184,6 +193,23 @@ impl AppState {
         self.attached = true;
         self.last_place = None;
         self.last_attempt = Some(Instant::now());
+        // 采样前先隐藏自身，避免采到自己的颜色
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        self.sampled_bg = taskbar::window_screen_rect(taskbar).and_then(|tb| {
+            let tray_rc = taskbar::window_screen_rect(tray)?;
+            let y = (tb.top + tb.bottom) / 2;
+            let x = (tray_rc.left - 80).max(tb.left + 8);
+            gdi::sample_screen_color(x, y)
+        });
+    }
+
+    /// 当前实际使用的背景色。
+    fn resolved_bg(&self) -> Rgb {
+        if self.config.style.background.eq_ignore_ascii_case("auto") {
+            self.sampled_bg.unwrap_or(self.theme.bg_fallback)
+        } else {
+            gdi::parse_bg_color(&self.config.style.background).unwrap_or(self.theme.bg_fallback)
+        }
     }
 
     fn on_timer(&mut self, hwnd: HWND) {
@@ -194,7 +220,7 @@ impl AppState {
                 .last_attempt
                 .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(1));
             if can_try {
-                self.attach_taskbar();
+                self.attach_taskbar(hwnd);
                 if self.attached {
                     self.metrics = self.collector.update();
                     self.relayout(hwnd);
@@ -272,27 +298,31 @@ impl AppState {
         let key = taskbar::compute_place_key(taskbar, tray, bar_w, bar_h, dpi);
         if let Some(k) = key {
             if self.last_place != Some(k) {
-                if taskbar::embed_and_place(hwnd, taskbar, &k) {
+                if taskbar::place_bar(hwnd, &k) {
                     self.last_place = Some(k);
                 } else {
                     self.reset_attachment();
                 }
+            } else {
+                // 保持置顶，避免被重新激活的任务栏盖住
+                let _ = taskbar::raise_bar(hwnd);
             }
         }
     }
 
-    fn paint(&mut self, hwnd: HWND, paint_dc: HDC) {
+    fn paint(&mut self, paint_dc: HDC) {
+        let bg = self.resolved_bg();
         let (Some(layout), Some(gdi)) = (self.layout.as_ref(), self.gdi.as_mut()) else {
             return;
         };
-        gdi.render(paint_dc, layout, &self.theme, &self.config, hwnd);
+        gdi.render(paint_dc, layout, &self.theme, bg);
     }
 
     fn on_taskbar_created(&mut self, hwnd: HWND) {
         self.reset_attachment();
         self.last_attempt = None;
         let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-        self.attach_taskbar();
+        self.attach_taskbar(hwnd);
         if self.attached {
             self.metrics = self.collector.update();
             self.relayout(hwnd);
@@ -364,7 +394,7 @@ unsafe extern "system" fn wnd_proc(
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 if !state_ptr.is_null() {
-                    (*state_ptr).paint(hwnd, hdc);
+                    (*state_ptr).paint(hdc);
                 }
                 let _ = EndPaint(hwnd, &ps);
                 return LRESULT(0);
